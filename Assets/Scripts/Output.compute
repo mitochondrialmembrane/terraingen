@@ -1,0 +1,89 @@
+// Each #kernel tells which function to compile; you can have many kernels
+#pragma kernel CSMain
+
+// Create a RenderTexture with enableRandomWrite flag and set it
+// with cs.SetTexture
+RWTexture2D<float4> Result;
+
+struct Vertex {
+    float3 position;
+    uint3 faces0;
+    uint3 faces1;
+    uint type; // river, terrain, lake, sea, gully, unknown
+    uint id;
+    float c;
+    float a;
+    float w;
+    float p;
+    float b;
+};
+
+struct Face {
+    uint3 vertices;
+    uint3 edges;
+    int toSubdivide;
+};
+
+StructuredBuffer<Vertex> inputVertices;
+StructuredBuffer<Face> inputTriangles;
+
+RWStructuredBuffer<float3> terrainVertices;
+RWStructuredBuffer<float3> terrainNormals;
+RWStructuredBuffer<uint> terrainTypes;
+
+uint _NumInputTriangles;
+
+float3 computeFaceNormal(uint triIndex) {
+    uint3 tri = inputTriangles[triIndex].vertices;
+
+    float3 v0 = inputVertices[tri.x].position;
+    float3 v1 = inputVertices[tri.y].position;
+    float3 v2 = inputVertices[tri.z].position;
+
+    return normalize(cross(v1 - v0, v2 - v0));
+}
+
+float3 computeVertexNormal(uint vIndex) {
+    float3 normal = float3(0,0,0);
+    Vertex v = inputVertices[vIndex];
+    //return normalize(v.position);
+
+    for (uint i = 0; i < 6; i++) {
+        uint triIndex;
+        if (i < 3) triIndex = v.faces0[i];
+        else triIndex = v.faces1[i % 3];
+        
+        if (triIndex != -1) {
+            normal += computeFaceNormal(triIndex);
+        }
+    }
+    return normalize(normal);
+}
+
+uint getType(uint3 tri) {
+    return inputVertices[tri.x].type;
+}
+
+[numthreads(64,1,1)]
+void CSMain (uint3 id : SV_DispatchThreadID)
+{
+    uint triIndex = id.x;
+
+    if (triIndex >= _NumInputTriangles) return;
+    
+    uint3 tri = inputTriangles[triIndex].vertices;
+
+    float3 v0 = inputVertices[tri.x].position;
+    float3 v1 = inputVertices[tri.y].position;
+    float3 v2 = inputVertices[tri.z].position;
+    
+    terrainVertices[triIndex * 3] = v0;
+    terrainVertices[triIndex * 3 + 1] = v1;
+    terrainVertices[triIndex * 3 + 2] = v2;
+
+    terrainNormals[triIndex * 3] = computeVertexNormal(tri.x);
+    terrainNormals[triIndex * 3 + 1] = computeVertexNormal(tri.y);
+    terrainNormals[triIndex * 3 + 2] = computeVertexNormal(tri.z);
+
+    terrainTypes[triIndex] = getType(tri);
+}

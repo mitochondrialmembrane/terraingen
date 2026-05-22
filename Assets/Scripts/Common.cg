@@ -1,0 +1,70 @@
+// Atmospheric scattering helper functions
+// Based on Sean O'Neil's GPU Gems 2 implementation
+
+// Constants for atmospheric scattering
+#define fSamples 2.0
+#define nSamples 2
+#define fScaleDepth 0.25
+#define fInvScaleDepth 4.0
+
+// Calculate the scale factor for atmospheric density
+float scale(float fCos)
+{
+    float x = 1.0 - fCos;
+    return fScaleDepth * exp(-0.00287 + x * (0.459 + x * (3.83 + x * (-6.80 + x * 5.25))));
+}
+
+// Calculate the near intersection of a ray with the atmosphere
+float getNearIntersection(float3 v3CameraPos, float3 v3Ray, float fCameraHeight2, float fOuterRadius2)
+{
+    float B = 2.0 * dot(v3CameraPos, v3Ray);
+    float C = fCameraHeight2 - fOuterRadius2;
+    float fDet = max(0.0, B * B - 4.0 * C);
+    return 0.5 * (-B - sqrt(fDet));
+}
+
+// Calculate atmospheric scattering for a given ray
+float3 calculateScattering(float3 v3CameraPos, float3 v3Ray, float3 v3LightDir, 
+                          float3 v3InvWavelength, float fCameraHeight, float fCameraHeight2,
+                          float fOuterRadius, float fOuterRadius2, float fInnerRadius, float fInnerRadius2,
+                          float fKrESun, float fKmESun, float fKr4PI, float fKm4PI,
+                          float fScale, float fScaleOverScaleDepth)
+{
+    // Get the ray from the camera to the vertex and its length
+    float3 v3Pos = v3CameraPos + v3Ray * fOuterRadius;
+    float3 v3RayDir = v3Pos - v3CameraPos;
+    float fFar = length(v3RayDir);
+    v3RayDir /= fFar;
+    
+    // Calculate the closest intersection of the ray with the outer atmosphere
+    float fNear = getNearIntersection(v3CameraPos, v3RayDir, fCameraHeight2, fOuterRadius2);
+    
+    // Calculate the ray's start and end positions in the atmosphere
+    float3 v3Start = v3CameraPos + v3RayDir * fNear;
+    fFar -= fNear;
+    float fStartAngle = dot(v3RayDir, v3Start) / fOuterRadius;
+    float fStartDepth = exp(-fInvScaleDepth);
+    float fStartOffset = fStartDepth * scale(fStartAngle);
+    
+    // Initialize the scattering loop variables
+    float fSampleLength = fFar / fSamples;
+    float fScaledLength = fSampleLength * fScale;
+    float3 v3SampleRay = v3RayDir * fSampleLength;
+    float3 v3SamplePoint = v3Start + v3SampleRay * 0.5;
+    
+    // Loop through the sample points
+    float3 v3FrontColor = float3(0.0, 0.0, 0.0);
+    for (int i = 0; i < nSamples; i++)
+    {
+        float fHeight = length(v3SamplePoint);
+        float fDepth = exp(fScaleOverScaleDepth * (fInnerRadius - fHeight));
+        float fLightAngle = dot(v3LightDir, v3SamplePoint) / fHeight;
+        float fCameraAngle = dot(v3RayDir, v3SamplePoint) / fHeight;
+        float fScatter = (fStartOffset + fDepth * (scale(fLightAngle) - scale(fCameraAngle)));
+        float3 v3Attenuate = exp(-fScatter * (v3InvWavelength * fKr4PI + fKm4PI));
+        v3FrontColor += v3Attenuate * (fDepth * fScaledLength);
+        v3SamplePoint += v3SampleRay;
+    }
+    
+    return v3FrontColor;
+}

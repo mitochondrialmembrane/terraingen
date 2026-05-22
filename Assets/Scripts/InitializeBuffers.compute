@@ -1,0 +1,55 @@
+#pragma kernel VertexMain
+#pragma kernel EdgeMain
+#pragma kernel TriangleMain
+
+struct Vertex {
+    float3 position;
+    uint3 faces0;
+    uint3 faces1;
+    uint type; // river, terrain, lake, sea, gully, unknown
+    uint id;
+    float c;
+    float a;
+    float w;
+    float p;
+    float b;
+};
+
+struct Edge {
+    uint2 faces;
+    uint2 vertices;
+    int toSubdivide;
+    uint complement;
+    uint type;
+};
+
+struct Face {
+    uint3 vertices;
+    uint3 edges;
+    int toSubdivide;
+};
+
+StructuredBuffer<Vertex> origVertices;
+StructuredBuffer<Edge> origEdges;
+StructuredBuffer<Face> origTriangles;
+RWStructuredBuffer<Vertex> newVertices;
+RWStructuredBuffer<Edge> newEdges;
+RWStructuredBuffer<Face> newTriangles;
+
+[numthreads(64,1,1)]
+void VertexMain (uint3 id : SV_DispatchThreadID)
+{
+    newVertices[id.x] = origVertices[id.x];
+}
+
+[numthreads(64,1,1)]
+void EdgeMain (uint3 id : SV_DispatchThreadID)
+{
+    newEdges[id.x] = origEdges[id.x];
+}
+
+[numthreads(64,1,1)]
+void TriangleMain (uint3 id : SV_DispatchThreadID)
+{
+    newTriangles[id.x] = origTriangles[id.x];
+}

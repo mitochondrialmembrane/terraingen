@@ -1,0 +1,84 @@
+// Each #kernel tells which function to compile; you can have many kernels
+#pragma kernel CSMain
+
+struct Vertex {
+    float3 position;
+    uint3 faces0;
+    uint3 faces1;
+    uint type; // river, terrain, lake, sea, gully, unknown
+    uint id;
+    float c;
+    float a;
+    float w;
+    float p;
+    float b;
+};
+
+struct Edge {
+    uint2 faces;
+    uint2 vertices;
+    int toSubdivide;
+    uint complement;
+    uint type;
+};
+
+struct Face {
+    uint3 vertices;
+    uint3 edges;
+    int toSubdivide;
+};
+
+StructuredBuffer<Vertex> vertices;
+RWStructuredBuffer<Edge> edges;
+RWStructuredBuffer<Face> triangles;
+
+float _MaxDistance;
+float3 _CamPos;
+float3 _CamDir;
+uint _NumInputTriangles;
+float4 _FrustumPlanes[6];
+
+RWByteAddressBuffer _Counter;
+
+bool IsTriangleInFrustum(float3 v0, float3 v1, float3 v2)
+{
+    for (int i = 0; i < 6; i++)
+    {
+        float4 plane = _FrustumPlanes[i];
+
+        float d0 = dot(plane.xyz, v0) + plane.w;
+        float d1 = dot(plane.xyz, v1) + plane.w;
+        float d2 = dot(plane.xyz, v2) + plane.w;
+
+        if (d0 < 0 && d1 < 0 && d2 < 0)
+            return false;
+    }
+
+    return true;
+}
+
+[numthreads(64,1,1)]
+void CSMain (uint3 id : SV_DispatchThreadID)
+{
+    uint triIndex = id.x;
+
+    if (triIndex >= _NumInputTriangles) return;
+
+    Face tri = triangles[triIndex];
+
+    Vertex v0 = vertices[tri.vertices.x];
+    Vertex v1 = vertices[tri.vertices.y];
+    Vertex v2 = vertices[tri.vertices.z];
+
+    float3 center = (v0.position + v1.position + v2.position) / 3.0;
+
+    if (IsTriangleInFrustum(v0.position, v1.position, v2.position) && distance(center, _CamPos) < _MaxDistance) {
+        edges[tri.edges.x].toSubdivide = 1;
+        edges[tri.edges.y].toSubdivide = 1;
+        edges[tri.edges.z].toSubdivide = 1;
+        triangles[triIndex].toSubdivide = 1;
+    }
+    else {
+        triangles[triIndex].toSubdivide = 0;
+    }
+}

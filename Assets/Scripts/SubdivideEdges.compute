@@ -1,0 +1,236 @@
+// Each #kernel tells which function to compile; you can have many kernels
+#pragma kernel CSMain
+
+struct Vertex {
+    float3 position;
+    uint3 faces0;
+    uint3 faces1;
+    uint type; // river, terrain, lake, sea, gully, unknown
+    uint id;
+    float c;
+    float a;
+    float w;
+    float p;
+    float b;
+};
+
+struct Edge {
+    uint2 faces;
+    uint2 vertices;
+    int toSubdivide;
+    uint complement;
+    uint type;
+};
+
+struct Face {
+    uint3 vertices;
+    uint3 edges;
+    int toSubdivide;
+};
+
+RWStructuredBuffer<Vertex> vertices;
+RWStructuredBuffer<Edge> edges;
+RWStructuredBuffer<Face> triangles;
+
+uint _NumInputEdges;
+
+// initialize at numInputVertices
+RWByteAddressBuffer _Counter;
+uint _LOD;
+uint _MaxLOD;
+float _Radius;
+
+float Hash(uint id) {
+    id = (id ^ 61u) ^ (id >> 16);
+    id *= 9u;
+    id = id ^ (id >> 4);
+    id *= 0x27d4eb2du;
+    id = id ^ (id >> 15);
+    return frac(id / 4294967296.0); // Normalize to [0, 1)
+}
+
+float interpolate(float a, float b, float alpha) {
+    alpha = clamp(alpha, 0, 1);
+    return (1 - alpha) * a + alpha * b;
+}
+
+float3 applyHorizontalDisplacement(float3 position, Edge e) {
+    Face f0 = triangles[e.faces.x];
+    Face f1 = triangles[e.faces.y];
+
+    Vertex v0 = vertices[e.vertices.x];
+    Vertex v1 = vertices[e.vertices.y];
+    
+    float3 up = normalize(position);
+    float3 forward = normalize(v1.position - v0.position);
+    float3 right = normalize(cross(up, forward));
+    
+    // generate random numbers
+    float u = 2.0 * Hash(v0.id * 12345u + v1.id * 67890u) - 1.0;
+    float v = 2.0 * Hash(v0.id * 67890u + v1.id * 12345u) - 1.0;
+
+    float distance = length(v1.position - v0.position);
+    
+    position += 0.125 * distance * u * forward + 0.05 * distance * v * right;
+    
+    return position;
+}
+
+Vertex initializeVertex(Vertex v0  , Vertex v1, Edge e) {
+    Vertex newVertex;
+    newVertex.position = (v0.position + v1.position) * 0.5;
+    newVertex.c = (v0.c + v1.c) * 0.5;
+    newVertex.a = (v0.a + v1.a) * 0.5;
+    newVertex.w = (v0.w + v1.w) * 0.5;
+    newVertex.p = (v0.p + v1.p) * 0.5;
+    newVertex.b = (v0.b + v1.b) * 0.5;
+    newVertex.id = v0.id * v1.id;   // TODO: use a better hash function
+
+    newVertex.faces0 = uint3(-1, -1, -1);
+    newVertex.faces1 = uint3(-1, -1, -1);
+
+    // Apply horizontal displacement to break regularity and linearity
+    if (_LOD > 3) {
+        newVertex.position = applyHorizontalDisplacement(newVertex.position, e);
+    }
+
+    return newVertex;
+}
+
+float calculateTerrainElevation(Vertex v_a, Vertex v_b, Vertex vNew) {
+    float k = min(0.1 * _LOD, 1.0);
+    float delta = 1.0 - 0.4 * k;
+    float xi = Hash(vNew.id);
+
+    float h_a = min(length(v_a.position), length(v_b.position));
+    float h_b = max(length(v_a.position), length(v_b.position));
+
+    float oldDryMountain = interpolate(h_a, h_b, 0.6 + 0.4 * delta * (xi - 1.0));  
+
+    //float oldDryMountain = interpolate(h_a, h_b, 0.5 + 0.4 * delta * (xi - 1.0));
+    float oldWetMountain = interpolate(h_a, h_b, 0.8 + 0.6 * delta * (xi - 1.0));
+    float youngMountain = interpolate(h_a, h_b, 0.5 + 0.5 * delta * (pow(xi, _LOD) - 1.0));
+
+    float oldDryPeak = xi * vNew.c;
+    float oldWetPeak = (1 - xi * xi) * vNew.c;
+    float youngPeak = xi * xi * vNew.c;
+
+
+    float output = interpolate(oldDryMountain, oldWetMountain, vNew.w);
+    output = interpolate(youngMountain, output, vNew.a);
+    //output = oldDryMountain = interpolate(h_a, h_b, 0.9);
+
+    // TODO: Terraced Mountain
+    float tau = 7;
+    float T = tau * floor(output / tau);
+    float beta = clamp((output - T) / tau, 0, 1);
+    float terracedMountain = T + beta * beta * (3.0 - 2.0 * beta) * tau;
+    float LOD_interpolation = pow(0.5, _LOD);
+
+    float terracedBlend = saturate(((1.0 - vNew.w) * 0.5 + (1 - vNew.a) * 0.5) * LOD_interpolation);
+    
+    output = interpolate(output, terracedMountain, terracedBlend);
+
+    float peak = interpolate(oldDryPeak, oldWetPeak, vNew.w);
+    peak = interpolate(youngPeak, peak, vNew.a);
+    float mountainous = interpolate(output, _Radius + peak, LOD_interpolation);
+
+    // TODO: Hills 
+    float chi = Hash(vNew.id * vNew.id);
+    float epsilon;
+    if (chi < 0.5) {
+        epsilon = length(v_a.position - v_b.position);
+    }
+    else {
+        epsilon = -length(v_a.position - v_b.position) / 3.0;
+    }
+    float H_max = 8;
+    float H_i = min(H_max, 0.5 * (1.0 - xi * xi) * epsilon) * vNew.b;
+    mountainous += H_i * (1 - k) * vNew.w;
+
+    output = interpolate(mountainous, output, vNew.p);
+
+    return output;
+}
+
+uint3 calculateRiverTerrainSubdivision(Vertex v0, Vertex v1, Edge e) {
+    if (v0.type == 0 && v1.type == 0) {
+        if (e.type == 0) return uint3(0,0,0);
+        return uint3(1,1,1);
+    }
+    //TODO: implement R4a & b
+    if (e.type == 0) return uint3(0,0,0);
+    return uint3(1,1,1);
+}
+
+bool isRiverTerrainSubdivision(Vertex v0, Vertex v1, Edge e) {
+    return (v0.type == 0 || v0.type == 1) && (v1.type == 0 || v1.type == 1) && 
+        (e.type == 0 || e.type == 1) && (v0.type == 0 || v1.type == 0);
+}
+
+bool isTerrainTerrainSubdivision(Vertex v0, Vertex v1, Edge e) {
+    return v0.type == 1 && v1.type == 1 && e.type == 1;
+}
+
+
+
+[numthreads(64,1,1)]
+void CSMain (uint3 id : SV_DispatchThreadID)
+{
+    uint edgeIndex = id.x;
+    
+    if (edgeIndex >= _NumInputEdges) return;
+
+    Edge edge = edges[edgeIndex];
+
+    if (edge.toSubdivide == 0) {
+        edges[edgeIndex].complement = -1;
+        return;
+    }
+
+    Face f0 = triangles[edge.faces.x];
+    Face f1 = triangles[edge.faces.y];
+
+    Vertex v0 = vertices[edge.vertices.x];
+    Vertex v1 = vertices[edge.vertices.y];
+
+    Vertex newVertex = initializeVertex(v0, v1, edge);
+    Edge newEdge;
+
+    uint outputVertexStart;
+    _Counter.InterlockedAdd(0, 1, outputVertexStart);
+
+    uint outputEdgeStart;
+    _Counter.InterlockedAdd(8, 1, outputEdgeStart);
+
+    uint3 newTypes;
+
+    if (isRiverTerrainSubdivision(v0, v1, edge)) {
+        newTypes = calculateRiverTerrainSubdivision(v0, v1, edge);
+
+    }
+    else if (isTerrainTerrainSubdivision(v0, v1, edge)) {
+        newVertex.position = normalize(newVertex.position) * calculateTerrainElevation(v0, v1, newVertex);
+        newTypes = uint3(1, 1, 1);
+    }
+    else {
+        newTypes = uint3(edge.type, edge.type, edge.type);
+    }
+    edge.type = newTypes[0];
+    newVertex.type = newTypes[1];
+    newEdge.type = newTypes[2];
+
+    vertices[outputVertexStart] = newVertex;
+
+    newEdge.vertices = uint2(outputVertexStart, edge.vertices.y);
+    newEdge.faces = uint2(-1,-1);
+    newEdge.toSubdivide = 0;
+    newEdge.complement = -1;
+    edge.vertices = uint2(edge.vertices.x, outputVertexStart);
+    edge.faces = uint2(-1,-1);
+    edge.toSubdivide = 0;
+    edge.complement = outputEdgeStart;
+
+    edges[edgeIndex] = edge;
+    edges[outputEdgeStart] = newEdge;
+}

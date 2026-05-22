@@ -1,0 +1,515 @@
+// Each #kernel tells which function to compile; you can have many kernels
+#pragma kernel CSMain
+
+struct Vertex {
+    float3 position;
+    uint3 faces0;
+    uint3 faces1;
+    uint type; // river, terrain, lake, sea, gully, unknown
+    uint id;
+    float c;
+    float a;
+    float w;
+    float p;
+    float b;
+};
+
+struct Edge {
+    uint2 faces;
+    uint2 vertices;
+    int toSubdivide;
+    uint complement;
+    uint type;
+};
+
+struct Face {
+    uint3 vertices;
+    uint3 edges;
+    int toSubdivide;
+};
+
+RWStructuredBuffer<Vertex> vertices;
+RWStructuredBuffer<Edge> edges;
+RWStructuredBuffer<Face> triangles;
+
+RWByteAddressBuffer _Counter;
+uint _NumInputTriangles;
+
+bool isRiverTerrainSubdivision(Vertex v0, Vertex v1) {
+    return (v0.type == 0 || v0.type == 1) && (v1.type == 0 || v1.type == 1);
+}
+
+bool beta(Vertex v0, Vertex v1) {
+    return false;
+}
+
+uint calculateRiverTerrainEdge(Vertex v0, Vertex v1) {
+    if (v0.type == 0 && v1.type == 0) {
+        return 0;
+    }
+    if (v0.type == 1 && v1.type == 1) {
+        return 1;
+    }
+    if (beta(v0, v1)) {
+        return 0;
+    }
+    return 1;
+}
+
+uint getEdgeType(Vertex v0, Vertex v1) {
+    if (isRiverTerrainSubdivision(v0, v1)) {
+        return calculateRiverTerrainEdge(v0, v1);
+    }
+    return v0.type;
+}
+
+void addTwoGhostFaces(uint triIndex, uint toNotSplit) {
+    uint outputTriStart;
+    _Counter.InterlockedAdd(4, 2, outputTriStart);
+
+    uint outputEdgeStart;
+    _Counter.InterlockedAdd(8, 2, outputEdgeStart);
+
+    Face tri = triangles[triIndex];
+
+    uint a = toNotSplit;
+    uint b = (toNotSplit + 1) % 3;
+    uint c = (toNotSplit + 2) % 3;
+
+    uint v0index = tri.vertices[c];
+    uint v1index = tri.vertices[a];
+    uint v2index = tri.vertices[b];
+
+    uint m1index = edges[tri.edges[c]].vertices.y;
+    uint m2index = edges[tri.edges[b]].vertices.y;
+
+    uint v0m1m2index = triIndex;
+    uint v2m2m1index = outputTriStart;
+    uint v1v2m1index = outputTriStart + 1;
+
+    uint m1m2index = outputEdgeStart;
+    uint v2m1index = outputEdgeStart + 1;
+
+    Face v0m1m2;
+    Face v2m2m1;
+    Face v1v2m1;
+    Edge m1m2;
+    Edge v2m1;
+
+    uint v2m2index = 0;
+    uint m2v0index = 0;
+    uint v0m1index = 0;
+    uint m1v1index = 0;
+
+
+    if (edges[tri.edges[b]].vertices.x == tri.vertices[b]) {
+        v2m2index = tri.edges[b];
+        m2v0index = edges[v2m2index].complement;
+        edges[m2v0index].faces[0] = v0m1m2index;
+        edges[v2m2index].faces[0] = v2m2m1index;
+    }
+    else {
+        m2v0index = tri.edges[b];
+        v2m2index = edges[m2v0index].complement;
+        edges[m2v0index].faces[1] = v0m1m2index;
+        edges[v2m2index].faces[1] = v2m2m1index;
+    }
+
+    if (edges[tri.edges[c]].vertices.x == tri.vertices[c]) {
+        v0m1index = tri.edges[c];
+        m1v1index = edges[v0m1index].complement;
+        edges[v0m1index].faces[0] = v0m1m2index;
+        edges[m1v1index].faces[0] = v1v2m1index;
+    }
+    else {
+        m1v1index = tri.edges[c];
+        v0m1index = edges[m1v1index].complement;
+        edges[v0m1index].faces[1] = v0m1m2index;
+        edges[m1v1index].faces[1] = v1v2m1index;
+    }
+
+    uint v1v2index = tri.edges[a];
+
+    if (edges[v1v2index].vertices.x == tri.vertices[a]) {
+        edges[v1v2index].faces[0] = v1v2m1index;
+    }
+    else {
+        edges[v1v2index].faces[1] = v1v2m1index;
+    }
+
+    Vertex m1 = vertices[m1index];
+    Vertex m2 = vertices[m2index];
+    Vertex v0 = vertices[v0index];
+    Vertex v2 = vertices[v2index];
+
+    m1m2.type = getEdgeType(m1, m2);
+    v2m1.type = getEdgeType(v2, m1);
+
+    m1m2.faces = uint2(v0m1m2index, v2m2m1index);
+    m1m2.vertices = uint2(m1index, m2index);
+    m1m2.toSubdivide = 0;
+    m1m2.complement = -1;
+
+    v2m1.faces = uint2(v2m2m1index, outputTriStart);
+    v2m1.vertices = uint2(v2index, m1index);
+    v2m1.toSubdivide = 0;
+    v2m1.complement = -1;
+
+
+    v0m1m2.vertices = uint3(v0index, m1index, m2index);
+    v0m1m2.edges = uint3(v0m1index, m1m2index, m2v0index);
+    v0m1m2.toSubdivide = 0;
+
+    v2m2m1.vertices = uint3(v2index, m2index, m1index);
+    v2m2m1.edges = uint3(v2m2index, m1m2index, v2m1index);
+    v2m2m1.toSubdivide = 0;
+
+    v1v2m1.vertices = uint3(v1index, v2index, m1index);
+    v1v2m1.edges = uint3(v1v2index, v2m2index, m1v1index);
+    v1v2m1.toSubdivide = 0;
+
+
+    edges[m1m2index] = m1m2;
+    edges[v2m1index] = v2m1;
+
+    triangles[v0m1m2index] = v0m1m2;
+    triangles[v2m2m1index] = v2m2m1;
+    triangles[v1v2m1index] = v1v2m1;
+
+    
+    for (int i = 0; i < 3; i++) {
+        if (vertices[v0index].faces0[i] == triIndex) {
+            vertices[v0index].faces0[i] = v0m1m2index;
+        }
+        if (vertices[v1index].faces0[i] == triIndex) {
+            vertices[v1index].faces0[i] = v1v2m1index;
+        }
+        if (vertices[v2index].faces0[i] == triIndex) {
+            vertices[v2index].faces0[i] = v2m2m1index;
+        }
+        if (vertices[v0index].faces1[i] == triIndex) {
+            vertices[v0index].faces1[i] = v0m1m2index;
+        }
+        if (vertices[v1index].faces1[i] == triIndex) {
+            vertices[v1index].faces1[i] = v1v2m1index;
+        }
+        if (vertices[v2index].faces1[i] == triIndex) {
+            vertices[v2index].faces1[i] = v2m2m1index;
+        }
+    }
+}
+
+
+void addGhostFace(uint triIndex, uint toSplit) {
+    uint outputTriStart;
+    _Counter.InterlockedAdd(4, 1, outputTriStart);
+
+    uint outputEdgeStart;
+    _Counter.InterlockedAdd(8, 1, outputEdgeStart);
+    
+    Face tri = triangles[triIndex];
+
+    uint a = toSplit;
+    uint b = (toSplit + 1) % 3;
+    uint c = (toSplit + 2) % 3;
+
+    uint v0index = tri.vertices[c];
+    uint v1index = tri.vertices[a];
+    uint v2index = tri.vertices[b];
+
+    uint mindex = edges[tri.edges[a]].vertices.y;
+
+    Face v0v1m;
+    Face mv2v0;
+
+    uint v0v1mindex = triIndex;
+    uint mv2v0index = outputTriStart;
+
+    Edge v0m;
+
+    uint v0mindex = outputEdgeStart;
+    uint v1mindex = 0;
+    uint mv2index = 0;
+
+    if (edges[tri.edges[a]].vertices.x == tri.vertices[a]) {
+        v1mindex = tri.edges[a];
+        mv2index = edges[v1mindex].complement;
+        edges[v1mindex].faces[0] = v0v1mindex;
+        edges[mv2index].faces[0] = mv2v0index;
+        /*vertices[mindex].faces0[0] = v0v1mindex;
+        vertices[mindex].faces0[1] = mv2v0index;
+        vertices[mindex].faces0[2] = v0v1mindex;*/
+    }
+    else {
+        mv2index = tri.edges[a];
+        v1mindex = edges[mv2index].complement;
+        edges[v1mindex].faces[1] = v0v1mindex;
+        edges[mv2index].faces[1] = mv2v0index;
+        /*vertices[mindex].faces1[0] = v0v1mindex;
+        vertices[mindex].faces1[1] = mv2v0index;
+        vertices[mindex].faces1[2] = v0v1mindex;*/
+    }
+
+    uint v0v1index = tri.edges[c];
+    uint v2v0index = tri.edges[b];
+
+    if (edges[v0v1index].vertices.x == tri.vertices[c]) {
+        edges[v0v1index].faces[0] = v0v1mindex;
+    }
+    else {
+        edges[v0v1index].faces[1] = v0v1mindex;
+    }
+    if (edges[v2v0index].vertices.x == tri.vertices[b]) {
+        edges[v2v0index].faces[0] = mv2v0index;
+    }
+    else {
+        edges[v2v0index].faces[1] = mv2v0index;
+    }
+
+    Vertex m = vertices[mindex];
+    Vertex v0 = vertices[v0index];
+    Vertex v2 = vertices[v2index];
+
+    v0m.type = getEdgeType(v0, m);
+
+    v0m.faces = uint2(v0v1mindex, mv2v0index);
+    v0m.vertices = uint2(v0index, mindex);
+    v0m.toSubdivide = 0;
+    v0m.complement = -1;
+
+
+    v0v1m.vertices = uint3(v0index, v1index, mindex);
+    mv2v0.vertices = uint3(mindex, v2index, v0index);
+    v0v1m.edges = uint3(v0v1index, v1mindex, v0mindex);
+    mv2v0.edges = uint3(mv2index, v2v0index, v0mindex);
+    v0v1m.toSubdivide = 0;
+    mv2v0.toSubdivide = 0;
+
+    edges[v0mindex] = v0m;
+
+    triangles[v0v1mindex] = v0v1m;
+    triangles[mv2v0index] = mv2v0;
+
+    
+    for (int i = 0; i < 3; i++) {
+        if (vertices[v0index].faces0[i] == triIndex) {
+            vertices[v0index].faces0[i] = v0v1mindex;
+        }
+        if (vertices[v1index].faces0[i] == triIndex) {
+            vertices[v1index].faces0[i] = v0v1mindex;
+        }
+        if (vertices[v2index].faces0[i] == triIndex) {
+            vertices[v2index].faces0[i] = mv2v0index;
+        }
+        if (vertices[v0index].faces1[i] == triIndex) {
+            vertices[v0index].faces1[i] = v0v1mindex;
+        }
+        if (vertices[v1index].faces1[i] == triIndex) {
+            vertices[v1index].faces1[i] = v0v1mindex;
+        }
+        if (vertices[v2index].faces1[i] == triIndex) {
+            vertices[v2index].faces1[i] = mv2v0index;
+        }
+    }
+}
+
+
+[numthreads(64,1,1)]
+void CSMain (uint3 id : SV_DispatchThreadID)
+{
+    uint triIndex = id.x;
+
+    if (triIndex >= _NumInputTriangles) return;
+
+    Face tri = triangles[triIndex];
+
+    if (tri.toSubdivide == 0) {
+        uint subdivideCount = 0;
+        uint subdividingIndex = 0;
+        uint nonsubdividingIndex = 0;
+
+        for (uint i = 0; i < 3; i++) {
+            if (edges[tri.edges[i]].complement != -1) {
+                subdividingIndex = i;
+                subdivideCount += 1;
+            }
+            else {
+                nonsubdividingIndex = i;
+            }
+        }
+
+        if (subdivideCount == 1) {
+            addGhostFace(triIndex, subdividingIndex);
+        }
+        else if (subdivideCount == 2) {
+            addTwoGhostFaces(triIndex, nonsubdividingIndex);
+        }
+        return;
+    }
+
+    uint outputTriStart;
+    _Counter.InterlockedAdd(4, 3, outputTriStart);
+
+    uint outputEdgeStart;
+    _Counter.InterlockedAdd(8, 3, outputEdgeStart);
+
+    uint v0index = tri.vertices.x;
+    uint v1index = tri.vertices.y;
+    uint v2index = tri.vertices.z;
+
+    uint m0index = edges[tri.edges.x].vertices.y;
+    uint m1index = edges[tri.edges.y].vertices.y;
+    uint m2index = edges[tri.edges.z].vertices.y;
+
+    Face v0m0m2;
+    Face v1m1m0;
+    Face v2m2m1;
+    Face m0m1m2;
+
+    uint v0m0m2index = outputTriStart;
+    uint v1m1m0index = outputTriStart + 1;
+    uint v2m2m1index = outputTriStart + 2;
+    uint m0m1m2index = triIndex;
+
+    Edge m0m1;
+    Edge m1m2;
+    Edge m2m0;
+
+    uint m0m1index = outputEdgeStart;
+    uint m1m2index = outputEdgeStart + 1;
+    uint m2m0index = outputEdgeStart + 2;
+
+    uint v0m0index = 0;
+    uint m0v1index = 0;
+    uint v1m1index = 0;
+    uint m1v2index = 0;
+    uint v2m2index = 0;
+    uint m2v0index = 0;
+
+    if (edges[tri.edges.x].vertices.x == tri.vertices.x) {
+        v0m0index = tri.edges.x;
+        m0v1index = edges[v0m0index].complement;
+        edges[v0m0index].faces[0] = v0m0m2index;
+        edges[m0v1index].faces[0] = v1m1m0index;
+        vertices[m0index].faces0[0] = v0m0m2index;
+        vertices[m0index].faces0[1] = v1m1m0index;
+        vertices[m0index].faces0[2] = m0m1m2index;
+    }
+    else {
+        m0v1index = tri.edges.x;
+        v0m0index = edges[m0v1index].complement;
+        edges[v0m0index].faces[1] = v0m0m2index;
+        edges[m0v1index].faces[1] = v1m1m0index;
+        vertices[m0index].faces1[0] = v0m0m2index;
+        vertices[m0index].faces1[1] = v1m1m0index;
+        vertices[m0index].faces1[2] = m0m1m2index;
+    }
+    if (edges[tri.edges.y].vertices.x == tri.vertices.y) {
+        v1m1index = tri.edges.y;
+        m1v2index = edges[v1m1index].complement;
+        edges[v1m1index].faces[0] = v1m1m0index;
+        edges[m1v2index].faces[0] = v2m2m1index;
+        vertices[m1index].faces0[0] = v1m1m0index;
+        vertices[m1index].faces0[1] = v2m2m1index;
+        vertices[m1index].faces0[2] = m0m1m2index;
+    }
+    else {
+        m1v2index = tri.edges.y;
+        v1m1index = edges[m1v2index].complement;
+        edges[v1m1index].faces[1] = v1m1m0index;
+        edges[m1v2index].faces[1] = v2m2m1index;
+        vertices[m1index].faces1[0] = v1m1m0index;
+        vertices[m1index].faces1[1] = v2m2m1index;
+        vertices[m1index].faces1[2] = m0m1m2index;
+    }
+    if (edges[tri.edges.z].vertices.x == tri.vertices.z) {
+        v2m2index = tri.edges.z;
+        m2v0index = edges[v2m2index].complement;
+        edges[v2m2index].faces[0] = v2m2m1index;
+        edges[m2v0index].faces[0] = v0m0m2index;
+        vertices[m2index].faces0[0] = v2m2m1index;
+        vertices[m2index].faces0[1] = v0m0m2index;
+        vertices[m2index].faces0[2] = m0m1m2index;
+    }
+    else {
+        m2v0index = tri.edges.z;
+        v2m2index = edges[m2v0index].complement;
+        edges[v2m2index].faces[1] = v2m2m1index;
+        edges[m2v0index].faces[1] = v0m0m2index;
+        vertices[m2index].faces1[0] = v2m2m1index;
+        vertices[m2index].faces1[1] = v0m0m2index;
+        vertices[m2index].faces1[2] = m0m1m2index;
+    }
+
+    Vertex m0 = vertices[m0index];
+    Vertex m1 = vertices[m1index];
+    Vertex m2 = vertices[m2index];
+
+    m0m1.type = getEdgeType(m0, m1);
+    m1m2.type = getEdgeType(m1, m2);
+    m2m0.type = getEdgeType(m2, m0);
+
+    m0m1.faces = uint2(m0m1m2index, v1m1m0index);
+    m1m2.faces = uint2(m0m1m2index, v2m2m1index);
+    m2m0.faces = uint2(m0m1m2index, v0m0m2index);
+    m0m1.vertices = uint2(m0index, m1index);
+    m1m2.vertices = uint2(m1index, m2index);
+    m2m0.vertices = uint2(m2index, m0index);
+    m0m1.toSubdivide = 0;
+    m1m2.toSubdivide = 0;
+    m2m0.toSubdivide = 0;
+    m0m1.complement = -1;
+    m1m2.complement = -1;
+    m2m0.complement = -1;
+
+    v0m0m2.vertices = uint3(v0index, m0index, m2index);
+    v1m1m0.vertices = uint3(v1index, m1index, m0index);
+    v2m2m1.vertices = uint3(v2index, m2index, m1index);
+    m0m1m2.vertices = uint3(m0index, m1index, m2index);
+    v0m0m2.edges = uint3(v0m0index, m2m0index, m2v0index);
+    v1m1m0.edges = uint3(v1m1index, m0m1index, m0v1index);
+    v2m2m1.edges = uint3(v2m2index, m1m2index, m1v2index);
+    m0m1m2.edges = uint3(m0m1index, m1m2index, m2m0index);
+    v0m0m2.toSubdivide = 0;
+    v1m1m0.toSubdivide = 0;
+    v2m2m1.toSubdivide = 0;
+    m0m1m2.toSubdivide = 0;
+
+    edges[m0m1index] = m0m1;
+    edges[m1m2index] = m1m2;
+    edges[m2m0index] = m2m0;
+
+    triangles[v0m0m2index] = v0m0m2;
+    triangles[v1m1m0index] = v1m1m0;
+    triangles[v2m2m1index] = v2m2m1;
+    triangles[m0m1m2index] = m0m1m2;
+
+    /*edges[v0m0index].complement = -1;
+    edges[m0v1index].complement = -1;
+    edges[v1m1index].complement = -1;
+    edges[m1v2index].complement = -1;
+    edges[v2m2index].complement = -1;
+    edges[m2v0index].complement = -1;*/
+
+    
+    for (int i = 0; i < 3; i++) {
+        if (vertices[v0index].faces0[i] == triIndex) {
+            vertices[v0index].faces0[i] = v0m0m2index;
+        }
+        if (vertices[v1index].faces0[i] == triIndex) {
+            vertices[v1index].faces0[i] = v1m1m0index;
+        }
+        if (vertices[v2index].faces0[i] == triIndex) {
+            vertices[v2index].faces0[i] = v2m2m1index;
+        }
+        if (vertices[v0index].faces1[i] == triIndex) {
+            vertices[v0index].faces1[i] = v0m0m2index;
+        }
+        if (vertices[v1index].faces1[i] == triIndex) {
+            vertices[v1index].faces1[i] = v1m1m0index;
+        }
+        if (vertices[v2index].faces1[i] == triIndex) {
+            vertices[v2index].faces1[i] = v2m2m1index;
+        }
+    }
+}
